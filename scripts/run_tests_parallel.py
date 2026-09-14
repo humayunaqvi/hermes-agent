@@ -104,6 +104,28 @@ _DEFAULT_FILE_RETRIES = 1
 # CI jobs by estimated total time, so no one job gets all the slow files.
 _DURATIONS_FILE = "test_durations.json"
 
+# Human collection output varies with verbosity and can contain warning text
+# that looks like counts. A per-attempt plugin writes actual selected items to
+# a private sidecar instead; both files share the subprocess temp-root cleanup.
+_COLLECT_ACCT_MODULE = "hermes_parallel_collect_acct"
+_COLLECT_ACCT_PLUGIN_SOURCE = '''\
+"""Record selected pytest items without depending on terminal verbosity."""
+import json
+from pathlib import Path
+
+
+def pytest_sessionfinish(session):
+    """Persist the post-deselection count; write failures fail pytest itself."""
+    Path(__file__).with_suffix(".json").write_text(
+        json.dumps(len(session.items)), encoding="utf-8"
+    )
+'''
+
+
+def _is_collect_only(pytest_args: List[str]) -> bool:
+    """Return whether the forwarded CLI requests collection without execution."""
+    return any(tok in ("--collect-only", "--co") for tok in pytest_args)
+
 
 def _split_pathspec(value: str) -> List[str]:
     """Split a separator-joined path list (``--paths``/``--files``/
@@ -380,7 +402,19 @@ def _run_one_file_once(
     file_timeout: float,
 ) -> Tuple[Path, int, str, dict[str, int], float]:
     """Single attempt of a per-file pytest subprocess (see _run_one_file)."""
+    collect_only = _is_collect_only(pytest_args)
     cmd = [sys.executable, "-m", "pytest", str(file), *pytest_args]
+    if collect_only:
+        # Inject before user args so collection accounting always loads.
+        cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            _COLLECT_ACCT_MODULE,
+            str(file),
+            *pytest_args,
+        ]
 
     # Give this subprocess its own pytest temp root.
     #
@@ -401,22 +435,40 @@ def _run_one_file_once(
     env = os.environ.copy()
     temproot = tempfile.mkdtemp(prefix="hermes-pytest-tmproot-")
     env["PYTEST_DEBUG_TEMPROOT"] = temproot
+    selected = None
+    if collect_only:
+        plugin_dir = temproot
+        try:
+            (Path(plugin_dir) / f"{_COLLECT_ACCT_MODULE}.py").write_text(
+                _COLLECT_ACCT_PLUGIN_SOURCE, encoding="utf-8"
+            )
+        except OSError:
+            shutil.rmtree(temproot, ignore_errors=True)
+            raise
+        prior = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            plugin_dir if not prior else plugin_dir + os.pathsep + prior
+        )
 
     subproc_start = time.monotonic()
     # launch the pytest process
-    proc = subprocess.Popen(
-        cmd,
-        cwd=repo_root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace",
-        env=env,
-        # POSIX: place the child at the head of its own process group so
-        # _kill_tree can SIGKILL the group atomically.
-        # Windows: this maps to CREATE_NEW_PROCESS_GROUP in CPython 3.12+;
-        # _kill_tree handles the Windows path via taskkill /F /T.
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=repo_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            env=env,
+            # POSIX: place the child at the head of its own process group so
+            # _kill_tree can SIGKILL the group atomically.
+            # Windows: this maps to CREATE_NEW_PROCESS_GROUP in CPython 3.12+;
+            # _kill_tree handles the Windows path via taskkill /F /T.
+            start_new_session=True,
+        )
+    except BaseException:
+        shutil.rmtree(temproot, ignore_errors=True)
+        raise
 
     # Capture the pgid NOW, before the leader can exit and be reaped. Once
     # the leader is reaped, os.getpgid(proc.pid) raises ProcessLookupError
@@ -454,6 +506,22 @@ def _run_one_file_once(
         _kill_tree(proc, pgid=pgid)
 
         output +=  "\n"
+        if collect_only:
+            try:
+                selected = json.loads(
+                    (Path(temproot) / f"{_COLLECT_ACCT_MODULE}.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                if type(selected) is not int or selected < 0:
+                    raise ValueError("selected count must be a nonnegative integer")
+            except (OSError, ValueError) as exc:
+                selected = None
+                output += f"\nCollection accounting unavailable: {exc}\n"
+                # No evidence is not an empty file. Fail closed even if another
+                # file selected tests; keep all existing nonzero exit codes.
+                if rc in (0, 5):
+                    rc = 1
     finally:
         # Delete the temp root for this attempt. Nothing reads it after the
         # subprocess exits. More than 3000 of them fill the disk of the
@@ -468,7 +536,11 @@ def _run_one_file_once(
         # NOTHING was collected across every file, so a broken invocation
         # (venv without pytest, -k that matches nothing) can't report green.
         rc = 0
-    summary = _parse_pytest_summary(output)
+    if collect_only:
+        # No console text is evidence of collection or execution outcomes.
+        summary = {"selected": selected} if selected is not None else {}
+    else:
+        summary = _parse_pytest_summary(output)
     subproc_wall = time.monotonic() - subproc_start
     return file, rc, output, summary, subproc_wall
 
@@ -483,6 +555,7 @@ def _parse_pytest_summary(output: str) -> dict[str, int]:
 
     Returns a dict with keys ``passed``, ``failed``, ``skipped``, ``errors``,
     ``xfailed``, ``xpassed`` (only keys found in the output are present).
+    Collection-only accounting comes from the private pytest sidecar instead.
     """
     result: dict[str, int] = {}
     # Walk backwards from the end — the summary line is always near the tail.
@@ -531,6 +604,7 @@ def _print_progress(
     test_counts: dict[Path, int],
     file_summary: dict[str, int] | None = None,
     subproc_wall: float | None = None,
+    collection_only: bool = False,
 ) -> None:
     """Single-line live progress.
 
@@ -543,6 +617,14 @@ def _print_progress(
     time and the queue-inclusive elapsed time.
     """
     status = "✓" if rc == 0 else "✗"
+    if collection_only:
+        selected = (file_summary or {}).get("selected")
+        count = f"{selected} selected" if selected is not None else "count unavailable"
+        print(
+            f"{status} {_format_file(file, repo_root)} ({count}; collection only)",
+            flush=True,
+        )
+        return
     pct = min((tests_done / approx_total_tests * 100), 100) if approx_total_tests else 0
     # Digit width for left-side counter padding (derived from total file count).
     fw = len(str(tests_passed + tests_failed))
@@ -969,6 +1051,7 @@ def main() -> int:
     # Bare flags run before any explicit ``--`` passthrough so ordering is
     # intuitive (``run_tests.sh tests/foo.py -q -- --tb=long`` → ``-q --tb=long``).
     pytest_passthrough = bare_passthrough + explicit_passthrough
+    collection_only = _is_collect_only(pytest_passthrough)
 
     # Parse --slice (or HERMES_TEST_SLICE) early so we can exit on bad input
     # before doing any expensive discovery.
@@ -1029,7 +1112,7 @@ def main() -> int:
         return 0
 
     # Count individual tests per file
-    test_counts = _approximately_count_tests(files, repo_root)
+    test_counts = {} if collection_only else _approximately_count_tests(files, repo_root)
     approx_total_tests = sum(test_counts.values())
 
     # Apply slicing if requested — distribute files across CI jobs by
@@ -1041,7 +1124,13 @@ def main() -> int:
         test_counts = {f: test_counts[f] for f in files if f in test_counts}
         approx_total_tests = sum(test_counts.values())
 
-    if roots:
+    if collection_only:
+        print(
+            f"Collecting from {len(files)} test files with -j {args.jobs}; "
+            "no tests will be executed",
+            flush=True,
+        )
+    elif roots:
         roots_str = [str(r.relative_to(repo_root)) if r.is_relative_to(repo_root) else str(r) for r in roots]
         print(
             f"Discovered {len(files)} test files (~{approx_total_tests} tests) under "
@@ -1067,16 +1156,19 @@ def main() -> int:
     tests_passed = 0
     tests_failed = 0
     tests_skipped = 0
-    # Every collected outcome, not just pass/fail: a legitimately all-skipped
-    # (platform-gated) file reports "2 skipped" and must NOT trip the
-    # nothing-ran guard, whereas a file that died before collection reports
-    # nothing at all and must.
-    tests_collected = 0
+    # MEASURED count used by the nothing-ran guard:
+    # - execution runs: sum of parsed pass/fail/skip/error/xfail outcomes
+    # - collect-only: sum of structured ``selected`` counts (never as "passed")
+    # A legitimately all-skipped (platform-gated) file reports "2 skipped" and
+    # must NOT trip the guard; a file that died before collection reports
+    # nothing and must.
+    tests_measured = 0
     lock = threading.Lock()
 
     def _on_done(file: Path, started_at: float, fut: "Future[Tuple[Path, int, str, Dict[str, int], float]]") -> None:
+        """Accumulate measured outcomes while preserving every per-file failure."""
         nonlocal files_done, tests_done, pass_count, fail_count, tests_passed, tests_failed, tests_skipped
-        nonlocal tests_collected
+        nonlocal tests_measured
         n_tests = test_counts.get(file, 0)
         try:
             fpath, rc, output, summary, subproc_wall = fut.result()
@@ -1092,19 +1184,23 @@ def main() -> int:
                     repo_root, tests_passed, tests_failed,
                     test_counts,
                     subproc_wall=0.0,
+                    collection_only=collection_only,
                 )
             return
         with lock:
             files_done += 1
             tests_done += n_tests
-            # Accumulate test-level counts from parsed summary.
-            tests_passed += summary.get("passed", 0)
-            tests_failed += summary.get("failed", 0)
-            tests_skipped += summary.get("skipped", 0)
-            tests_collected += sum(
-                summary.get(k, 0)
-                for k in ("passed", "failed", "skipped", "errors", "xfailed", "xpassed")
-            )
+            if collection_only:
+                tests_measured += summary.get("selected", 0)
+            else:
+                # Accumulate test-level counts from parsed execution summary.
+                tests_passed += summary.get("passed", 0)
+                tests_failed += summary.get("failed", 0)
+                tests_skipped += summary.get("skipped", 0)
+                tests_measured += sum(
+                    summary.get(k, 0)
+                    for k in ("passed", "failed", "skipped", "errors", "xfailed", "xpassed")
+                )
             file_times.append((fpath, subproc_wall))
             if rc == 0:
                 pass_count += 1
@@ -1118,6 +1214,7 @@ def main() -> int:
                 test_counts,
                 file_summary=summary,
                 subproc_wall=subproc_wall,
+                collection_only=collection_only,
             )
             if rc != 0:
                 _print_inline_failure(fpath, output, repo_root, pytest_passthrough)
@@ -1141,14 +1238,25 @@ def main() -> int:
     elapsed = time.monotonic() - started
     print()
     pct = min(100, (tests_done / approx_total_tests * 100)) if approx_total_tests else 0
-    skipped_note = f", {tests_skipped} skipped" if tests_skipped else ""
-    print(f"=== Summary: {len(files)} files, {tests_passed} tests passed, {tests_failed} failed{skipped_note} ({pct:.0f}% complete) in {elapsed:.1f}s ({args.jobs} workers) ===")
+    if collection_only:
+        print(
+            f"=== Summary: {len(files)} files, {tests_measured} tests selected "
+            f"(collection only; not executed), {fail_count} files failed in "
+            f"{elapsed:.1f}s ({args.jobs} workers) ==="
+        )
+    else:
+        skipped_note = f", {tests_skipped} skipped" if tests_skipped else ""
+        print(
+            f"=== Summary: {len(files)} files, {tests_passed} tests passed, "
+            f"{tests_failed} failed{skipped_note} ({pct:.0f}% complete) in "
+            f"{elapsed:.1f}s ({args.jobs} workers) ==="
+        )
 
     # Host-OS gating note: tests marked for another OS were skipped by the
     # conftest hook, not run. Say so explicitly — a green local run on Linux
     # proves nothing about the macos_only/windows_only tests, and the reader
     # should know where they DO run rather than misreading skips as coverage.
-    off_host = _off_host_marker_files(files)
+    off_host = {} if collection_only else _off_host_marker_files(files)
     if off_host:
         print()
         for marker, n in sorted(off_host.items()):
@@ -1158,14 +1266,14 @@ def main() -> int:
                 f"SKIPPED on this host ({sys.platform}); they run on {lane}."
             )
 
-    # Zero tests collected across the WHOLE run is NOT a pass. Per-file rc=5
+    # Zero tests measured across the WHOLE run is NOT a pass. Per-file rc=5
     # is deliberately tolerated above (platform-gated files), but if NOTHING
-    # ran anywhere the invocation itself was broken — a venv without pytest, a
-    # -k/-m filter that matched nothing, or collection erroring everywhere.
-    # The summary line above reads green at a glance ("0 failed ... 100%
-    # complete"), which has been misread as a successful verification, so say
-    # it plainly AND fail the exit code.
-    no_tests_ran_at_all = bool(files) and tests_collected == 0
+    # was selected/executed anywhere the invocation itself was broken — a
+    # venv without pytest, a -k/-m filter that matched nothing, or collection
+    # erroring everywhere. The summary line above reads green at a glance
+    # ("0 failed ... 100% complete"), which has been misread as a successful
+    # verification, so say it plainly AND fail the exit code.
+    no_tests_ran_at_all = bool(files) and tests_measured == 0
     if no_tests_ran_at_all:
         print()
         print(
@@ -1191,8 +1299,9 @@ def main() -> int:
     # Save durations for future --slice runs. Each slice writes its own
     # partial test_durations.json; a CI merge step joins them later.
     # Locally, _save_durations merges with any existing cache so entries
-    # from previous runs aren't lost.
-    if file_times:
+    # from previous runs aren't lost. Collection-only never updates the
+    # execution-duration cache — those timings are not execution costs.
+    if file_times and not collection_only:
         _save_durations(file_times, repo_root)
         print(f"  Durations cached to {_DURATIONS_FILE} ({len(file_times)} files)")
 
